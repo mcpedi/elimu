@@ -12,6 +12,9 @@ import {
   assignments,
   attendanceRecords,
   auditLogs,
+  cbcEvidence,
+  cbcRubrics,
+  cbcStrands,
   departments,
   feeStructures,
   guardians,
@@ -1477,6 +1480,159 @@ export const schoolRouter = router({
       const rows = termIds.length && classIds.length ? await db.select({ classId: assessments.classId, termId: assessments.termId, score: marks.score, maxMarks: assessments.maxMarks, points: marks.gradePoints }).from(marks).innerJoin(assessments, eq(marks.assessmentId, assessments.id)).where(and(eq(assessments.schoolId, school.id), eq(assessments.academicYearId, input.academicYearId), inArray(assessments.classId, classIds), inArray(assessments.termId, termIds))) : [];
       const classTrends = classRows.map(classRecord => ({ class: classRecord, points: buildTermPerformanceTrend(termRows, rows.filter(row => row.classId === classRecord.id).map(row => ({ termId: row.termId, score: row.score, maxMarks: row.maxMarks, points: row.points }))).map(point => ({ ...point, meanGrade: point.entries ? calculateGrade(point.averagePercentage, 100, school.gradeScale ?? DEFAULT_KENYAN_GRADING_SCALE).grade : null })) }));
       return { academicYearId: input.academicYearId, classTrends };
+    }),
+  }),
+
+  cbc: router({
+    workspace: protectedProcedure.input(z.object({ classId: z.number().int().positive().optional() }).optional()).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      if (input?.classId) await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      const rubricFilter = input?.classId
+        ? and(eq(cbcRubrics.schoolId, school.id), eq(cbcRubrics.classId, input.classId))
+        : eq(cbcRubrics.schoolId, school.id);
+      const rubrics = await db.select({
+        id: cbcRubrics.id,
+        classId: cbcRubrics.classId,
+        subjectId: cbcRubrics.subjectId,
+        academicYearId: cbcRubrics.academicYearId,
+        termId: cbcRubrics.termId,
+        title: cbcRubrics.title,
+        belowDescriptor: cbcRubrics.belowDescriptor,
+        approachingDescriptor: cbcRubrics.approachingDescriptor,
+        meetingDescriptor: cbcRubrics.meetingDescriptor,
+        exceedingDescriptor: cbcRubrics.exceedingDescriptor,
+        classForm: schoolClasses.form,
+        classStream: schoolClasses.stream,
+        subjectName: subjects.name,
+        subjectCode: subjects.code,
+        academicYearName: academicYears.name,
+        termName: terms.name,
+      }).from(cbcRubrics)
+        .innerJoin(schoolClasses, eq(cbcRubrics.classId, schoolClasses.id))
+        .innerJoin(subjects, eq(cbcRubrics.subjectId, subjects.id))
+        .innerJoin(academicYears, eq(cbcRubrics.academicYearId, academicYears.id))
+        .innerJoin(terms, eq(cbcRubrics.termId, terms.id))
+        .where(rubricFilter)
+        .orderBy(desc(cbcRubrics.createdAt))
+        .limit(200);
+      const rubricIds = rubrics.map(rubric => rubric.id);
+      const strands = rubricIds.length
+        ? await db.select({ id: cbcStrands.id, rubricId: cbcStrands.rubricId, strandName: cbcStrands.strandName, subStrandName: cbcStrands.subStrandName, learningOutcome: cbcStrands.learningOutcome, createdAt: cbcStrands.createdAt })
+          .from(cbcStrands).where(inArray(cbcStrands.rubricId, rubricIds)).orderBy(asc(cbcStrands.strandName)).limit(500)
+        : [];
+      const observations = rubricIds.length
+        ? await db.select({
+          id: cbcEvidence.id,
+          strandId: cbcEvidence.strandId,
+          rubricId: cbcStrands.rubricId,
+          strandName: cbcStrands.strandName,
+          rubricTitle: cbcRubrics.title,
+          subjectName: subjects.name,
+          studentId: students.id,
+          firstName: students.firstName,
+          lastName: students.lastName,
+          admissionNo: students.admissionNo,
+          performanceLevel: cbcEvidence.performanceLevel,
+          evidence: cbcEvidence.evidence,
+          assessmentDate: cbcEvidence.assessmentDate,
+          updatedAt: cbcEvidence.updatedAt,
+        }).from(cbcEvidence)
+          .innerJoin(cbcStrands, eq(cbcEvidence.strandId, cbcStrands.id))
+          .innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id))
+          .innerJoin(subjects, eq(cbcRubrics.subjectId, subjects.id))
+          .innerJoin(students, eq(cbcEvidence.studentId, students.id))
+          .where(and(eq(cbcRubrics.schoolId, school.id), inArray(cbcRubrics.id, rubricIds)))
+          .orderBy(desc(cbcEvidence.assessmentDate), asc(students.lastName), asc(students.firstName))
+          .limit(500)
+        : [];
+      return { rubrics, strands, observations };
+    }),
+    learners: protectedProcedure.input(z.object({ classId: z.number().int().positive() })).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      return db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName, admissionNo: students.admissionNo })
+        .from(students)
+        .where(and(eq(students.schoolId, school.id), eq(students.currentClassId, input.classId), eq(students.status, "active")))
+        .orderBy(asc(students.lastName), asc(students.firstName))
+        .limit(300);
+    }),
+    createRubric: protectedProcedure.input(z.object({
+      classId: z.number().int().positive(),
+      subjectId: z.number().int().positive(),
+      academicYearId: z.number().int().positive(),
+      termId: z.number().int().positive(),
+      title: z.string().trim().min(2).max(160),
+      belowDescriptor: z.string().trim().min(4).max(1500),
+      approachingDescriptor: z.string().trim().min(4).max(1500),
+      meetingDescriptor: z.string().trim().min(4).max(1500),
+      exceedingDescriptor: z.string().trim().min(4).max(1500),
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [classRow, subjectRow, yearTerm] = await Promise.all([
+        db.select({ id: schoolClasses.id }).from(schoolClasses).where(and(eq(schoolClasses.id, input.classId), eq(schoolClasses.schoolId, school.id))).limit(1),
+        db.select({ id: subjects.id }).from(subjects).where(and(eq(subjects.id, input.subjectId), eq(subjects.schoolId, school.id), eq(subjects.isActive, true))).limit(1),
+        db.select({ termId: terms.id }).from(terms).innerJoin(academicYears, eq(terms.academicYearId, academicYears.id)).where(and(eq(terms.id, input.termId), eq(academicYears.id, input.academicYearId), eq(academicYears.schoolId, school.id))).limit(1),
+      ]);
+      if (!classRow.length || !subjectRow.length || !yearTerm.length) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose a class, active subject, academic year, and term that belong to this school." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId, input.subjectId);
+      const [created] = await db.insert(cbcRubrics).values({ ...input, schoolId: school.id, createdByUserId: ctx.user.id }).returning({ id: cbcRubrics.id });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.rubric_created", entityType: "cbcRubric", entityId: created.id, metadata: { classId: input.classId, subjectId: input.subjectId, academicYearId: input.academicYearId, termId: input.termId, title: input.title } });
+      return { success: true, id: created.id };
+    }),
+    updateRubric: protectedProcedure.input(z.object({
+      rubricId: z.number().int().positive(),
+      title: z.string().trim().min(2).max(160),
+      belowDescriptor: z.string().trim().min(4).max(1500),
+      approachingDescriptor: z.string().trim().min(4).max(1500),
+      meetingDescriptor: z.string().trim().min(4).max(1500),
+      exceedingDescriptor: z.string().trim().min(4).max(1500),
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [rubric] = await db.select({ id: cbcRubrics.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId }).from(cbcRubrics).where(and(eq(cbcRubrics.id, input.rubricId), eq(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!rubric) throw new TRPCError({ code: "NOT_FOUND", message: "CBC rubric not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, rubric.classId, rubric.subjectId);
+      const { rubricId, ...values } = input;
+      await db.update(cbcRubrics).set(values).where(eq(cbcRubrics.id, rubric.id));
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.rubric_updated", entityType: "cbcRubric", entityId: rubric.id, metadata: { title: input.title } });
+      return { success: true };
+    }),
+    createStrand: protectedProcedure.input(z.object({ rubricId: z.number().int().positive(), strandName: z.string().trim().min(2).max(160), subStrandName: z.string().trim().max(160).optional(), learningOutcome: z.string().trim().min(4).max(4000) })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [rubric] = await db.select({ id: cbcRubrics.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId }).from(cbcRubrics).where(and(eq(cbcRubrics.id, input.rubricId), eq(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!rubric) throw new TRPCError({ code: "NOT_FOUND", message: "CBC rubric not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, rubric.classId, rubric.subjectId);
+      const [strand] = await db.insert(cbcStrands).values({ ...input, subStrandName: input.subStrandName || null }).returning({ id: cbcStrands.id });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.strand_created", entityType: "cbcStrand", entityId: strand.id, metadata: { rubricId: input.rubricId, strandName: input.strandName, subStrandName: input.subStrandName ?? null } });
+      return { success: true, id: strand.id };
+    }),
+    recordEvidence: protectedProcedure.input(z.object({
+      strandId: z.number().int().positive(),
+      studentId: z.number().int().positive(),
+      performanceLevel: z.enum(["below", "approaching", "meeting", "exceeding"]),
+      evidence: z.string().trim().min(4).max(4000),
+      assessmentDate: dateSchema,
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [strand] = await db.select({ id: cbcStrands.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId })
+        .from(cbcStrands).innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id))
+        .where(and(eq(cbcStrands.id, input.strandId), eq(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!strand) throw new TRPCError({ code: "NOT_FOUND", message: "CBC strand not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, strand.classId, strand.subjectId);
+      const [student] = await db.select({ id: students.id }).from(students).where(and(eq(students.id, input.studentId), eq(students.schoolId, school.id), eq(students.currentClassId, strand.classId), eq(students.status, "active"))).limit(1);
+      if (!student) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an active learner from the rubric’s class." });
+      const assessmentDate = toDate(input.assessmentDate);
+      await db.insert(cbcEvidence).values({ ...input, assessmentDate, assessedByUserId: ctx.user.id, updatedAt: new Date() }).onConflictDoUpdate({
+        target: [cbcEvidence.studentId, cbcEvidence.strandId, cbcEvidence.assessmentDate],
+        set: { performanceLevel: input.performanceLevel, evidence: input.evidence, assessedByUserId: ctx.user.id, updatedAt: new Date() },
+      });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.evidence_recorded", entityType: "cbcEvidence", metadata: { studentId: input.studentId, strandId: input.strandId, performanceLevel: input.performanceLevel, assessmentDate: input.assessmentDate } });
+      return { success: true };
     }),
   }),
 

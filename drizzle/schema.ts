@@ -345,6 +345,49 @@ export const marks = pgTable("marks", {
   updatedAt: timestamp("updatedAt").defaultNow().notNull(),
 }, table => [uniqueIndex("mark_assessment_student_subject_unique").on(table.assessmentId, table.studentId, table.subjectId)]);
 
+export const cbcRubrics = pgTable("cbcRubrics", {
+  id: serial("id").primaryKey(),
+  schoolId: integer("schoolId").notNull().references(() => schools.id),
+  classId: integer("classId").notNull().references(() => schoolClasses.id),
+  subjectId: integer("subjectId").notNull().references(() => subjects.id),
+  academicYearId: integer("academicYearId").notNull().references(() => academicYears.id),
+  termId: integer("termId").notNull().references(() => terms.id),
+  title: varchar("title", { length: 160 }).notNull(),
+  belowDescriptor: text("belowDescriptor").notNull(),
+  approachingDescriptor: text("approachingDescriptor").notNull(),
+  meetingDescriptor: text("meetingDescriptor").notNull(),
+  exceedingDescriptor: text("exceedingDescriptor").notNull(),
+  createdByUserId: integer("createdByUserId").notNull().references(() => users.id),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, table => [
+  index("cbc_rubric_school_class_index").on(table.schoolId, table.classId),
+  index("cbc_rubric_subject_period_index").on(table.subjectId, table.academicYearId, table.termId),
+]);
+
+export const cbcStrands = pgTable("cbcStrands", {
+  id: serial("id").primaryKey(),
+  rubricId: integer("rubricId").notNull().references(() => cbcRubrics.id),
+  strandName: varchar("strandName", { length: 160 }).notNull(),
+  subStrandName: varchar("subStrandName", { length: 160 }),
+  learningOutcome: text("learningOutcome").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+}, table => [index("cbc_strand_rubric_index").on(table.rubricId)]);
+
+export const cbcEvidence = pgTable("cbcEvidence", {
+  id: serial("id").primaryKey(),
+  strandId: integer("strandId").notNull().references(() => cbcStrands.id),
+  studentId: integer("studentId").notNull().references(() => students.id),
+  assessedByUserId: integer("assessedByUserId").notNull().references(() => users.id),
+  performanceLevel: text("performanceLevel").$type<"below" | "approaching" | "meeting" | "exceeding">().notNull(),
+  evidence: text("evidence").notNull(),
+  assessmentDate: date("assessmentDate", { mode: "date" }).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().notNull(),
+}, table => [
+  uniqueIndex("cbc_evidence_student_strand_date_unique").on(table.studentId, table.strandId, table.assessmentDate),
+  index("cbc_evidence_strand_date_index").on(table.strandId, table.assessmentDate),
+]);
+
 export const attendanceRecords = pgTable("attendanceRecords", {
   id: serial("id").primaryKey(),
   classId: integer("classId").notNull().references(() => schoolClasses.id),

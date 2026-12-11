@@ -1,11 +1,39 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MODULE_WORKFLOW_OWNERS, roleNavigation, workspaceWorkflowVisibility } from "./Home";
+import { MODULE_WORKFLOW_OWNERS, roleNavigation, SCHOOL_FEATURE_CARDS, workspaceWorkflowVisibility } from "./Home";
 
 describe("school workspace organization", () => {
+  it("lists the nine requested feature areas and marks unimplemented modules clearly", () => {
+    expect(SCHOOL_FEATURE_CARDS.map(feature => feature.title)).toEqual([
+      "CBC Assessment",
+      "M-Pesa Fee Collection",
+      "Student Records",
+      "Attendance Tracking",
+      "Exams & Results",
+      "Staff & Payroll",
+      "Parent Communication",
+      "Financial Reports",
+      "Boarding Management",
+    ]);
+    expect(SCHOOL_FEATURE_CARDS.find(feature => feature.title === "CBC Assessment")?.description).toMatch(/Build competency rubrics/i);
+    expect(SCHOOL_FEATURE_CARDS.find(feature => feature.title === "Staff & Payroll")?.description).toMatch(/not available yet/i);
+    expect(SCHOOL_FEATURE_CARDS.find(feature => feature.title === "Boarding Management")?.destination).toBeNull();
+  });
+
+  it("mounts CBC rubric and strand tracking inside the Academics workspace", () => {
+    const source = readFileSync(new URL("./Home.tsx", import.meta.url), "utf8");
+    expect(source).toContain('import CbcCompetencyPanel from "./CbcCompetencyPanel"');
+    expect(source).toContain('<TabsTrigger value="cbc"');
+    expect(source).toContain('<TabsContent value="cbc"');
+    expect(source).toContain("<CbcCompetencyPanel />");
+    expect(SCHOOL_FEATURE_CARDS.find(feature => feature.title === "CBC Assessment")?.description).not.toMatch(/not available yet/i);
+  });
+
   it("keeps learner registration, records, access, and student setup under Students", () => {
     expect(MODULE_WORKFLOW_OWNERS.students).toEqual([
       "registration",
       "learner records",
+      "class assignment",
       "student lifecycle",
       "account access",
       "password recovery",

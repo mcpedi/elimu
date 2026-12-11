@@ -368,6 +368,46 @@ var marks = pgTable("marks", {
   enteredAt: timestamp("enteredAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().notNull()
 }, (table) => [uniqueIndex("mark_assessment_student_subject_unique").on(table.assessmentId, table.studentId, table.subjectId)]);
+var cbcRubrics = pgTable("cbcRubrics", {
+  id: serial("id").primaryKey(),
+  schoolId: integer("schoolId").notNull().references(() => schools.id),
+  classId: integer("classId").notNull().references(() => schoolClasses.id),
+  subjectId: integer("subjectId").notNull().references(() => subjects.id),
+  academicYearId: integer("academicYearId").notNull().references(() => academicYears.id),
+  termId: integer("termId").notNull().references(() => terms.id),
+  title: varchar("title", { length: 160 }).notNull(),
+  belowDescriptor: text("belowDescriptor").notNull(),
+  approachingDescriptor: text("approachingDescriptor").notNull(),
+  meetingDescriptor: text("meetingDescriptor").notNull(),
+  exceedingDescriptor: text("exceedingDescriptor").notNull(),
+  createdByUserId: integer("createdByUserId").notNull().references(() => users.id),
+  createdAt: timestamp("createdAt").defaultNow().notNull()
+}, (table) => [
+  index("cbc_rubric_school_class_index").on(table.schoolId, table.classId),
+  index("cbc_rubric_subject_period_index").on(table.subjectId, table.academicYearId, table.termId)
+]);
+var cbcStrands = pgTable("cbcStrands", {
+  id: serial("id").primaryKey(),
+  rubricId: integer("rubricId").notNull().references(() => cbcRubrics.id),
+  strandName: varchar("strandName", { length: 160 }).notNull(),
+  subStrandName: varchar("subStrandName", { length: 160 }),
+  learningOutcome: text("learningOutcome").notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull()
+}, (table) => [index("cbc_strand_rubric_index").on(table.rubricId)]);
+var cbcEvidence = pgTable("cbcEvidence", {
+  id: serial("id").primaryKey(),
+  strandId: integer("strandId").notNull().references(() => cbcStrands.id),
+  studentId: integer("studentId").notNull().references(() => students.id),
+  assessedByUserId: integer("assessedByUserId").notNull().references(() => users.id),
+  performanceLevel: text("performanceLevel").$type().notNull(),
+  evidence: text("evidence").notNull(),
+  assessmentDate: date("assessmentDate", { mode: "date" }).notNull(),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().notNull()
+}, (table) => [
+  uniqueIndex("cbc_evidence_student_strand_date_unique").on(table.studentId, table.strandId, table.assessmentDate),
+  index("cbc_evidence_strand_date_index").on(table.strandId, table.assessmentDate)
+]);
 var attendanceRecords = pgTable("attendanceRecords", {
   id: serial("id").primaryKey(),
   classId: integer("classId").notNull().references(() => schoolClasses.id),
@@ -3349,6 +3389,131 @@ var schoolRouter = router({
       const rows = termIds.length && classIds.length ? await db.select({ classId: assessments.classId, termId: assessments.termId, score: marks.score, maxMarks: assessments.maxMarks, points: marks.gradePoints }).from(marks).innerJoin(assessments, eq5(marks.assessmentId, assessments.id)).where(and3(eq5(assessments.schoolId, school.id), eq5(assessments.academicYearId, input.academicYearId), inArray2(assessments.classId, classIds), inArray2(assessments.termId, termIds))) : [];
       const classTrends = classRows.map((classRecord) => ({ class: classRecord, points: buildTermPerformanceTrend(termRows, rows.filter((row) => row.classId === classRecord.id).map((row) => ({ termId: row.termId, score: row.score, maxMarks: row.maxMarks, points: row.points }))).map((point) => ({ ...point, meanGrade: point.entries ? calculateGrade(point.averagePercentage, 100, school.gradeScale ?? DEFAULT_KENYAN_GRADING_SCALE).grade : null })) }));
       return { academicYearId: input.academicYearId, classTrends };
+    })
+  }),
+  cbc: router({
+    workspace: protectedProcedure.input(z3.object({ classId: z3.number().int().positive().optional() }).optional()).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      if (input?.classId) await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      const rubricFilter = input?.classId ? and3(eq5(cbcRubrics.schoolId, school.id), eq5(cbcRubrics.classId, input.classId)) : eq5(cbcRubrics.schoolId, school.id);
+      const rubrics = await db.select({
+        id: cbcRubrics.id,
+        classId: cbcRubrics.classId,
+        subjectId: cbcRubrics.subjectId,
+        academicYearId: cbcRubrics.academicYearId,
+        termId: cbcRubrics.termId,
+        title: cbcRubrics.title,
+        belowDescriptor: cbcRubrics.belowDescriptor,
+        approachingDescriptor: cbcRubrics.approachingDescriptor,
+        meetingDescriptor: cbcRubrics.meetingDescriptor,
+        exceedingDescriptor: cbcRubrics.exceedingDescriptor,
+        classForm: schoolClasses.form,
+        classStream: schoolClasses.stream,
+        subjectName: subjects.name,
+        subjectCode: subjects.code,
+        academicYearName: academicYears.name,
+        termName: terms.name
+      }).from(cbcRubrics).innerJoin(schoolClasses, eq5(cbcRubrics.classId, schoolClasses.id)).innerJoin(subjects, eq5(cbcRubrics.subjectId, subjects.id)).innerJoin(academicYears, eq5(cbcRubrics.academicYearId, academicYears.id)).innerJoin(terms, eq5(cbcRubrics.termId, terms.id)).where(rubricFilter).orderBy(desc2(cbcRubrics.createdAt)).limit(200);
+      const rubricIds = rubrics.map((rubric) => rubric.id);
+      const strands = rubricIds.length ? await db.select({ id: cbcStrands.id, rubricId: cbcStrands.rubricId, strandName: cbcStrands.strandName, subStrandName: cbcStrands.subStrandName, learningOutcome: cbcStrands.learningOutcome, createdAt: cbcStrands.createdAt }).from(cbcStrands).where(inArray2(cbcStrands.rubricId, rubricIds)).orderBy(asc2(cbcStrands.strandName)).limit(500) : [];
+      const observations = rubricIds.length ? await db.select({
+        id: cbcEvidence.id,
+        strandId: cbcEvidence.strandId,
+        rubricId: cbcStrands.rubricId,
+        strandName: cbcStrands.strandName,
+        rubricTitle: cbcRubrics.title,
+        subjectName: subjects.name,
+        studentId: students.id,
+        firstName: students.firstName,
+        lastName: students.lastName,
+        admissionNo: students.admissionNo,
+        performanceLevel: cbcEvidence.performanceLevel,
+        evidence: cbcEvidence.evidence,
+        assessmentDate: cbcEvidence.assessmentDate,
+        updatedAt: cbcEvidence.updatedAt
+      }).from(cbcEvidence).innerJoin(cbcStrands, eq5(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(subjects, eq5(cbcRubrics.subjectId, subjects.id)).innerJoin(students, eq5(cbcEvidence.studentId, students.id)).where(and3(eq5(cbcRubrics.schoolId, school.id), inArray2(cbcRubrics.id, rubricIds))).orderBy(desc2(cbcEvidence.assessmentDate), asc2(students.lastName), asc2(students.firstName)).limit(500) : [];
+      return { rubrics, strands, observations };
+    }),
+    learners: protectedProcedure.input(z3.object({ classId: z3.number().int().positive() })).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      return db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName, admissionNo: students.admissionNo }).from(students).where(and3(eq5(students.schoolId, school.id), eq5(students.currentClassId, input.classId), eq5(students.status, "active"))).orderBy(asc2(students.lastName), asc2(students.firstName)).limit(300);
+    }),
+    createRubric: protectedProcedure.input(z3.object({
+      classId: z3.number().int().positive(),
+      subjectId: z3.number().int().positive(),
+      academicYearId: z3.number().int().positive(),
+      termId: z3.number().int().positive(),
+      title: z3.string().trim().min(2).max(160),
+      belowDescriptor: z3.string().trim().min(4).max(1500),
+      approachingDescriptor: z3.string().trim().min(4).max(1500),
+      meetingDescriptor: z3.string().trim().min(4).max(1500),
+      exceedingDescriptor: z3.string().trim().min(4).max(1500)
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [classRow, subjectRow, yearTerm] = await Promise.all([
+        db.select({ id: schoolClasses.id }).from(schoolClasses).where(and3(eq5(schoolClasses.id, input.classId), eq5(schoolClasses.schoolId, school.id))).limit(1),
+        db.select({ id: subjects.id }).from(subjects).where(and3(eq5(subjects.id, input.subjectId), eq5(subjects.schoolId, school.id), eq5(subjects.isActive, true))).limit(1),
+        db.select({ termId: terms.id }).from(terms).innerJoin(academicYears, eq5(terms.academicYearId, academicYears.id)).where(and3(eq5(terms.id, input.termId), eq5(academicYears.id, input.academicYearId), eq5(academicYears.schoolId, school.id))).limit(1)
+      ]);
+      if (!classRow.length || !subjectRow.length || !yearTerm.length) throw new TRPCError5({ code: "BAD_REQUEST", message: "Choose a class, active subject, academic year, and term that belong to this school." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId, input.subjectId);
+      const [created] = await db.insert(cbcRubrics).values({ ...input, schoolId: school.id, createdByUserId: ctx.user.id }).returning({ id: cbcRubrics.id });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.rubric_created", entityType: "cbcRubric", entityId: created.id, metadata: { classId: input.classId, subjectId: input.subjectId, academicYearId: input.academicYearId, termId: input.termId, title: input.title } });
+      return { success: true, id: created.id };
+    }),
+    updateRubric: protectedProcedure.input(z3.object({
+      rubricId: z3.number().int().positive(),
+      title: z3.string().trim().min(2).max(160),
+      belowDescriptor: z3.string().trim().min(4).max(1500),
+      approachingDescriptor: z3.string().trim().min(4).max(1500),
+      meetingDescriptor: z3.string().trim().min(4).max(1500),
+      exceedingDescriptor: z3.string().trim().min(4).max(1500)
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [rubric] = await db.select({ id: cbcRubrics.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId }).from(cbcRubrics).where(and3(eq5(cbcRubrics.id, input.rubricId), eq5(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!rubric) throw new TRPCError5({ code: "NOT_FOUND", message: "CBC rubric not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, rubric.classId, rubric.subjectId);
+      const { rubricId, ...values } = input;
+      await db.update(cbcRubrics).set(values).where(eq5(cbcRubrics.id, rubric.id));
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.rubric_updated", entityType: "cbcRubric", entityId: rubric.id, metadata: { title: input.title } });
+      return { success: true };
+    }),
+    createStrand: protectedProcedure.input(z3.object({ rubricId: z3.number().int().positive(), strandName: z3.string().trim().min(2).max(160), subStrandName: z3.string().trim().max(160).optional(), learningOutcome: z3.string().trim().min(4).max(4e3) })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [rubric] = await db.select({ id: cbcRubrics.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId }).from(cbcRubrics).where(and3(eq5(cbcRubrics.id, input.rubricId), eq5(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!rubric) throw new TRPCError5({ code: "NOT_FOUND", message: "CBC rubric not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, rubric.classId, rubric.subjectId);
+      const [strand] = await db.insert(cbcStrands).values({ ...input, subStrandName: input.subStrandName || null }).returning({ id: cbcStrands.id });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.strand_created", entityType: "cbcStrand", entityId: strand.id, metadata: { rubricId: input.rubricId, strandName: input.strandName, subStrandName: input.subStrandName ?? null } });
+      return { success: true, id: strand.id };
+    }),
+    recordEvidence: protectedProcedure.input(z3.object({
+      strandId: z3.number().int().positive(),
+      studentId: z3.number().int().positive(),
+      performanceLevel: z3.enum(["below", "approaching", "meeting", "exceeding"]),
+      evidence: z3.string().trim().min(4).max(4e3),
+      assessmentDate: dateSchema
+    })).mutation(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      const [strand] = await db.select({ id: cbcStrands.id, classId: cbcRubrics.classId, subjectId: cbcRubrics.subjectId }).from(cbcStrands).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).where(and3(eq5(cbcStrands.id, input.strandId), eq5(cbcRubrics.schoolId, school.id))).limit(1);
+      if (!strand) throw new TRPCError5({ code: "NOT_FOUND", message: "CBC strand not found." });
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, strand.classId, strand.subjectId);
+      const [student] = await db.select({ id: students.id }).from(students).where(and3(eq5(students.id, input.studentId), eq5(students.schoolId, school.id), eq5(students.currentClassId, strand.classId), eq5(students.status, "active"))).limit(1);
+      if (!student) throw new TRPCError5({ code: "BAD_REQUEST", message: "Choose an active learner from the rubric\u2019s class." });
+      const assessmentDate = toDate(input.assessmentDate);
+      await db.insert(cbcEvidence).values({ ...input, assessmentDate, assessedByUserId: ctx.user.id, updatedAt: /* @__PURE__ */ new Date() }).onConflictDoUpdate({
+        target: [cbcEvidence.studentId, cbcEvidence.strandId, cbcEvidence.assessmentDate],
+        set: { performanceLevel: input.performanceLevel, evidence: input.evidence, assessedByUserId: ctx.user.id, updatedAt: /* @__PURE__ */ new Date() }
+      });
+      await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "cbc.evidence_recorded", entityType: "cbcEvidence", metadata: { studentId: input.studentId, strandId: input.strandId, performanceLevel: input.performanceLevel, assessmentDate: input.assessmentDate } });
+      return { success: true };
     })
   }),
   reportCards: router({
