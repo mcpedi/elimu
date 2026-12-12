@@ -43,7 +43,7 @@ import {
 } from "../../drizzle/schema";
 import { buildTermPerformanceTrend, calculateGrade, DEFAULT_KENYAN_GRADING_SCALE, summarizeMarks, summarizePerformanceEntries } from "../academics";
 import { buildClassResultSheet, buildFeeStatementSheet } from "../report-sheets";
-import { summarizeAttendance } from "../attendance";
+import { shouldNotifyGuardianOfAbsence, summarizeAttendance } from "../attendance";
 import { getDb, writeAuditLog } from "../db";
 import { adjustFeeDue, applyPayment } from "../fee-calculations";
 import { assertEligibleClassTeacher, assertRecordRemovable, validateClassCapacity, validateNamedRecordUpdate } from "../management-rules";
@@ -976,13 +976,14 @@ export const schoolRouter = router({
     const today = dayStamp();
     if (ctx.user.role === "parent" || ctx.user.role === "student") {
       const studentIds = await getLinkedStudentIds(ctx.user.id, ctx.user.role);
-      const [attendanceRows, feeRows, resultRows] = await Promise.all([
-        studentIds.length ? db.select({ status: attendanceRecords.status, date: attendanceRecords.attendanceDate }).from(attendanceRecords).where(inArray(attendanceRecords.studentId, studentIds)).orderBy(desc(attendanceRecords.attendanceDate)).limit(7) : [],
+      const [linkedLearners, attendanceRows, feeRows, resultRows] = await Promise.all([
+        studentIds.length ? db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName, admissionNo: students.admissionNo, form: schoolClasses.form, stream: schoolClasses.stream }).from(students).leftJoin(schoolClasses, eq(students.currentClassId, schoolClasses.id)).where(and(eq(students.schoolId, school.id), inArray(students.id, studentIds))).orderBy(asc(students.lastName), asc(students.firstName)).limit(20) : [],
+        studentIds.length ? db.select({ studentId: students.id, firstName: students.firstName, lastName: students.lastName, status: attendanceRecords.status, date: attendanceRecords.attendanceDate }).from(attendanceRecords).innerJoin(students, eq(attendanceRecords.studentId, students.id)).where(and(eq(students.schoolId, school.id), inArray(students.id, studentIds))).orderBy(desc(attendanceRecords.attendanceDate)).limit(7) : [],
         studentIds.length ? db.select({ amountDue: studentFeeAccounts.amountDue, amountPaid: studentFeeAccounts.amountPaid, studentId: studentFeeAccounts.studentId }).from(studentFeeAccounts).where(inArray(studentFeeAccounts.studentId, studentIds)) : [],
         studentIds.length ? db.select({ score: marks.score, grade: marks.grade, studentId: marks.studentId }).from(marks).where(inArray(marks.studentId, studentIds)).orderBy(desc(marks.enteredAt)).limit(10) : [],
       ]);
       const balance = feeRows.reduce((sum, row) => sum + Number(row.amountDue) - Number(row.amountPaid), 0);
-      return { kind: "portal" as const, linkedStudentCount: studentIds.length, feeBalance: balance, recentAttendance: attendanceRows, recentResults: resultRows, announcements: await announcementFeedForUser(ctx.user.id, ctx.user.role) };
+      return { kind: "portal" as const, linkedStudentCount: studentIds.length, linkedLearners, feeBalance: balance, recentAttendance: attendanceRows, recentResults: resultRows, announcements: await announcementFeedForUser(ctx.user.id, ctx.user.role) };
     }
 
     const [studentCount, teacherCount, classCount, attendanceCount, paymentSum, outstandingRows, recentPaymentRows, recentMarkRows] = await Promise.all([
@@ -1484,6 +1485,42 @@ export const schoolRouter = router({
   }),
 
   cbc: router({
+    progressDashboard: protectedProcedure.input(z.object({ classId: z.number().int().positive() })).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      const scope = and(eq(cbcRubrics.schoolId, school.id), eq(cbcRubrics.classId, input.classId), eq(students.schoolId, school.id));
+      const [levelRows, learnerRows, strandRows] = await Promise.all([
+        db.select({ level: cbcEvidence.performanceLevel, total: count() }).from(cbcEvidence)
+          .innerJoin(cbcStrands, eq(cbcEvidence.strandId, cbcStrands.id))
+          .innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id))
+          .innerJoin(students, eq(cbcEvidence.studentId, students.id))
+          .where(scope).groupBy(cbcEvidence.performanceLevel),
+        db.select({ total: sql<number>`count(distinct ${cbcEvidence.studentId})` }).from(cbcEvidence)
+          .innerJoin(cbcStrands, eq(cbcEvidence.strandId, cbcStrands.id))
+          .innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id))
+          .innerJoin(students, eq(cbcEvidence.studentId, students.id))
+          .where(scope),
+        db.select({ strandId: cbcStrands.id, strandName: cbcStrands.strandName, total: count(), meetingOrExceeding: sql<number>`count(*) filter (where ${cbcEvidence.performanceLevel} in ('meeting', 'exceeding'))` }).from(cbcEvidence)
+          .innerJoin(cbcStrands, eq(cbcEvidence.strandId, cbcStrands.id))
+          .innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id))
+          .innerJoin(students, eq(cbcEvidence.studentId, students.id))
+          .where(scope).groupBy(cbcStrands.id, cbcStrands.strandName).orderBy(asc(cbcStrands.strandName)).limit(100),
+      ]);
+      const levels = { below: 0, approaching: 0, meeting: 0, exceeding: 0 };
+      for (const row of levelRows) if (row.level in levels) levels[row.level as keyof typeof levels] = Number(row.total);
+      return { totalEvidence: Object.values(levels).reduce((sum, value) => sum + value, 0), learnersAssessed: Number(learnerRows[0]?.total ?? 0), levels, strandSummaries: strandRows.map(row => ({ ...row, total: Number(row.total), meetingOrExceeding: Number(row.meetingOrExceeding) })) };
+    }),
+    myProgress: protectedProcedure.query(async ({ ctx }) => {
+      requireRole(ctx.user, ["parent", "student"]);
+      const { db, school } = await getOperatingSchool();
+      const studentIds = await getLinkedStudentIds(ctx.user.id, ctx.user.role);
+      if (!studentIds.length) return [];
+      return db.select({ id: cbcEvidence.id, studentId: students.id, firstName: students.firstName, lastName: students.lastName, subjectName: subjects.name, rubricTitle: cbcRubrics.title, strandName: cbcStrands.strandName, subStrandName: cbcStrands.subStrandName, learningOutcome: cbcStrands.learningOutcome, performanceLevel: cbcEvidence.performanceLevel, evidence: cbcEvidence.evidence, assessmentDate: cbcEvidence.assessmentDate })
+        .from(cbcEvidence).innerJoin(cbcStrands, eq(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(subjects, eq(cbcRubrics.subjectId, subjects.id)).innerJoin(students, eq(cbcEvidence.studentId, students.id))
+        .where(and(eq(cbcRubrics.schoolId, school.id), eq(students.schoolId, school.id), inArray(students.id, studentIds)))
+        .orderBy(desc(cbcEvidence.assessmentDate), asc(students.lastName), asc(students.firstName)).limit(300);
+    }),
     workspace: protectedProcedure.input(z.object({ classId: z.number().int().positive().optional() }).optional()).query(async ({ ctx, input }) => {
       requireRole(ctx.user, academicRoles);
       const { db, school } = await getOperatingSchool();
@@ -2017,15 +2054,25 @@ export const schoolRouter = router({
       requireRole(ctx.user, academicRoles);
       const { db, school } = await getOperatingSchool();
       await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
-      const classStudents = await db.select({ id: students.id }).from(students).where(and(eq(students.currentClassId, input.classId), eq(students.schoolId, school.id)));
+      const classStudents = await db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName }).from(students).where(and(eq(students.currentClassId, input.classId), eq(students.schoolId, school.id)));
       const allowed = new Set(classStudents.map(row => row.id));
       if (input.records.some(record => !allowed.has(record.studentId))) throw new TRPCError({ code: "BAD_REQUEST", message: "Attendance may only be recorded for students in the selected class." });
-      for (const record of input.records) {
-        const attendanceDate = toDate(input.attendanceDate);
-        const [existing] = await db.select({ id: attendanceRecords.id }).from(attendanceRecords).where(and(eq(attendanceRecords.studentId, record.studentId), eq(attendanceRecords.attendanceDate, attendanceDate))).limit(1);
-        if (existing) await db.update(attendanceRecords).set({ classId: input.classId, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id }).where(eq(attendanceRecords.id, existing.id));
-        else await db.insert(attendanceRecords).values({ classId: input.classId, studentId: record.studentId, attendanceDate, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id });
-      }
+      await db.transaction(async tx => {
+        for (const record of input.records) {
+          const attendanceDate = toDate(input.attendanceDate);
+          const [existing] = await tx.select({ id: attendanceRecords.id, status: attendanceRecords.status }).from(attendanceRecords).where(and(eq(attendanceRecords.studentId, record.studentId), eq(attendanceRecords.attendanceDate, attendanceDate))).limit(1);
+          if (existing) await tx.update(attendanceRecords).set({ classId: input.classId, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id }).where(eq(attendanceRecords.id, existing.id));
+          else await tx.insert(attendanceRecords).values({ classId: input.classId, studentId: record.studentId, attendanceDate, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id });
+          if (shouldNotifyGuardianOfAbsence(existing?.status, record.status)) {
+            const learner = classStudents.find(row => row.id === record.studentId)!;
+            const guardiansWithAccounts = await tx.select({ userId: guardians.userId }).from(studentGuardians)
+              .innerJoin(guardians, eq(studentGuardians.guardianId, guardians.id)).innerJoin(users, eq(guardians.userId, users.id))
+              .where(and(eq(studentGuardians.studentId, record.studentId), eq(guardians.schoolId, school.id), eq(users.schoolId, school.id), eq(users.role, "parent"), isNotNull(guardians.userId)));
+            const recipientIds = Array.from(new Set(guardiansWithAccounts.map(row => row.userId).filter((id): id is number => id !== null)));
+            if (recipientIds.length) await tx.insert(notifications).values(recipientIds.map(userId => ({ userId, category: "attendance" as const, title: `Attendance update: ${learner.firstName} ${learner.lastName}`, body: `An absence was recorded for ${learner.firstName} ${learner.lastName} on ${input.attendanceDate}. Contact the school if you need help or believe this record is incorrect.`, link: "/" })));
+          }
+        }
+      });
       await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "attendance.recorded", entityType: "attendance", metadata: { classId: input.classId, attendanceDate: input.attendanceDate, count: input.records.length } });
       return { saved: input.records.length };
     }),

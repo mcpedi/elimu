@@ -1,5 +1,9 @@
 export type AttendanceEntry = { studentId: number; status: "present" | "absent" | "late" };
 
+export function shouldNotifyGuardianOfAbsence(previousStatus: AttendanceEntry["status"] | undefined, nextStatus: AttendanceEntry["status"]) {
+  return nextStatus === "absent" && previousStatus !== "absent";
+}
+
 export function summarizeAttendance(entries: AttendanceEntry[]) {
   const present = entries.filter(entry => entry.status === "present" || entry.status === "late").length;
   const absences = entries.filter(entry => entry.status === "absent").length;

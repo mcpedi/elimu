@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeAttendance } from "./attendance";
+import { shouldNotifyGuardianOfAbsence, summarizeAttendance } from "./attendance";
 import { adjustFeeDue, applyPayment } from "./fee-calculations";
 
 describe("finance and attendance workflow validation", () => {
@@ -26,5 +26,13 @@ describe("finance and attendance workflow validation", () => {
       { studentId: 2, status: "late" },
     ]);
     expect(summary).toEqual({ rate: 40, absences: 3, repeatedAbsenceStudentIds: [1] });
+  });
+
+  it("notifies guardians only when a record transitions into absent", () => {
+    expect(shouldNotifyGuardianOfAbsence(undefined, "absent")).toBe(true);
+    expect(shouldNotifyGuardianOfAbsence("present", "absent")).toBe(true);
+    expect(shouldNotifyGuardianOfAbsence("late", "absent")).toBe(true);
+    expect(shouldNotifyGuardianOfAbsence("absent", "absent")).toBe(false);
+    expect(shouldNotifyGuardianOfAbsence("absent", "present")).toBe(false);
   });
 });

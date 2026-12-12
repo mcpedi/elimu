@@ -44,6 +44,7 @@ export default function CbcCompetencyPanel() {
   const config = trpc.school.academics.config.useQuery();
   const [classId, setClassId] = useState("");
   const workspace = trpc.school.cbc.workspace.useQuery({ classId: Number(classId) }, { enabled: Boolean(classId) });
+  const progressDashboard = trpc.school.cbc.progressDashboard.useQuery({ classId: Number(classId) }, { enabled: Boolean(classId) });
   const utils = trpc.useUtils();
   const [rubricForm, setRubricForm] = useState(initialRubric);
   const [strandForm, setStrandForm] = useState({ rubricId: "", strandName: "", subStrandName: "", learningOutcome: "" });
@@ -94,6 +95,23 @@ export default function CbcCompetencyPanel() {
 
     {classId ? <>
       <div className="grid gap-3 sm:grid-cols-3"><div className="rounded-2xl border border-emerald-950/8 bg-white/85 p-4 dark:border-white/8 dark:bg-[#172420]"><p className="text-xs text-slate-500">Configured rubrics</p><p className="mt-1 text-2xl font-semibold text-[#143b31] dark:text-emerald-50">{rubricRows.length}</p></div><div className="rounded-2xl border border-emerald-950/8 bg-white/85 p-4 dark:border-white/8 dark:bg-[#172420]"><p className="text-xs text-slate-500">Strands & outcomes</p><p className="mt-1 text-2xl font-semibold text-[#143b31] dark:text-emerald-50">{strandRows.length}</p></div><div className="rounded-2xl border border-emerald-950/8 bg-white/85 p-4 dark:border-white/8 dark:bg-[#172420]"><p className="text-xs text-slate-500">Evidence entries</p><p className="mt-1 text-2xl font-semibold text-[#143b31] dark:text-emerald-50">{evidenceRows.length}</p></div></div>
+
+      <Card className="border-emerald-950/8 bg-white/85 dark:border-white/8 dark:bg-[#172420]">
+        <CardHeader><CardTitle className="text-base text-[#143b31] dark:text-emerald-50">Class CBC progress dashboard</CardTitle><CardDescription>Performance-level distribution is calculated from all recorded observations for this class; a learner may contribute more than one observation.</CardDescription></CardHeader>
+        <CardContent>
+          {progressDashboard.isLoading ? <div className="rounded-xl bg-[#f4f7f5] p-5 text-sm text-slate-500 dark:bg-white/5">Calculating class progress…</div> : progressDashboard.error ? <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">{progressDashboard.error.message}</p> : progressDashboard.data ? (() => {
+            const data = progressDashboard.data;
+            const meetingOrExceeding = data.levels.meeting + data.levels.exceeding;
+            const meetingOrExceedingShare = data.totalEvidence ? Math.round(meetingOrExceeding / data.totalEvidence * 100) : 0;
+            return <>
+              <div className="grid gap-3 sm:grid-cols-3"><div className="rounded-xl bg-[#f4f7f5] p-3 dark:bg-white/5"><p className="text-xs text-slate-500">Learners with evidence</p><p className="mt-1 text-xl font-semibold">{data.learnersAssessed}</p></div><div className="rounded-xl bg-[#f4f7f5] p-3 dark:bg-white/5"><p className="text-xs text-slate-500">Total evidence entries</p><p className="mt-1 text-xl font-semibold">{data.totalEvidence}</p></div><div className="rounded-xl bg-emerald-50 p-3 dark:bg-emerald-950/25"><p className="text-xs text-slate-500">Evidence at ME / EE</p><p className="mt-1 text-xl font-semibold text-emerald-800 dark:text-emerald-300">{meetingOrExceedingShare}%</p></div></div>
+              <div className="mt-5 grid gap-5 lg:grid-cols-2"><section><p className="mb-3 text-sm font-semibold">Evidence by performance level</p><div className="space-y-3">{levelDetails.map(level => { const total = data.levels[level.value]; const share = data.totalEvidence ? Math.round(total / data.totalEvidence * 100) : 0; return <div key={level.value}><div className="mb-1 flex justify-between gap-2 text-xs"><span>{level.short} · {level.title}</span><span className="tabular-nums text-slate-500">{total} · {share}%</span></div><div className="h-2 overflow-hidden rounded-full bg-emerald-950/8 dark:bg-white/10"><div role="progressbar" aria-label={`${level.title} evidence`} aria-valuenow={share} className="h-full rounded-full bg-[#0d7660]" style={{ width: `${share}%` }} /></div></div>; })}</div></section>
+                <section><p className="mb-3 text-sm font-semibold">Progress by strand</p>{data.strandSummaries.length ? <div className="space-y-2">{data.strandSummaries.slice(0, 6).map(strand => { const share = strand.total ? Math.round(strand.meetingOrExceeding / strand.total * 100) : 0; return <div key={strand.strandId} className="rounded-xl border border-emerald-950/7 p-3 dark:border-white/8"><div className="flex justify-between gap-2 text-sm"><span className="font-medium">{strand.strandName}</span><span className="text-xs text-slate-500">{share}% at ME / EE</span></div><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-emerald-950/8 dark:bg-white/10"><div className="h-full rounded-full bg-[#0d7660]" style={{ width: `${share}%` }} /></div><p className="mt-1 text-[11px] text-slate-400">{strand.total} observation(s)</p></div>; })}</div> : <EmptyState>No learner evidence has been recorded for this class yet.</EmptyState>}</section>
+              </div>
+            </>;
+          })() : null}
+        </CardContent>
+      </Card>
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card className="border-emerald-950/8 bg-white/85 dark:border-white/8 dark:bg-[#172420]">
