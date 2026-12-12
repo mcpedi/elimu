@@ -29,6 +29,13 @@ describe("school workspace organization", () => {
     expect(SCHOOL_FEATURE_CARDS.find(feature => feature.title === "CBC Assessment")?.description).not.toMatch(/not available yet/i);
   });
 
+  it("blocks the student portal until the first-login password has been changed", () => {
+    const source = readFileSync(new URL("./Home.tsx", import.meta.url), "utf8");
+    expect(source).toContain("trpc.auth.studentPasswordStatus.useQuery");
+    expect(source).toContain("studentPasswordStatus.data?.mustChangePassword");
+    expect(source).toContain("<StudentPasswordCard required />");
+  });
+
   it("keeps learner registration, records, access, and student setup under Students", () => {
     expect(MODULE_WORKFLOW_OWNERS.students).toEqual([
       "registration",

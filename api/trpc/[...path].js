@@ -4670,6 +4670,16 @@ var appRouter = router({
         throw new TRPCError6({ code: "BAD_REQUEST", message: error instanceof Error ? error.message : "Unable to complete Super Administrator setup." });
       }
     }),
+    studentPasswordStatus: protectedProcedure.query(async ({ ctx }) => {
+      if (ctx.user.role !== "student") return { mustChangePassword: false };
+      if (!ctx.user.schoolId) throw new TRPCError6({ code: "FORBIDDEN", message: "Your learner account is not linked to a school." });
+      const db = await getDb();
+      if (!db) throw new TRPCError6({ code: "INTERNAL_SERVER_ERROR", message: "Database service is unavailable." });
+      const [student] = await db.select({ id: students.id }).from(students).where(and4(eq6(students.userId, ctx.user.id), eq6(students.schoolId, ctx.user.schoolId))).limit(1);
+      if (!student) throw new TRPCError6({ code: "FORBIDDEN", message: "Your learner profile is not linked to this account." });
+      const [credential] = await db.select({ passwordHash: studentCredentials.passwordHash, passwordMode: studentCredentials.passwordMode }).from(studentCredentials).where(eq6(studentCredentials.studentId, student.id)).limit(1);
+      return { mustChangePassword: !credential?.passwordHash || credential.passwordMode !== "custom" };
+    }),
     loginStudent: publicProcedure.input(z4.object({ schoolCode: schoolCodeSchema, username: studentUsernameSchema, password: studentLoginPasswordSchema, rememberMe: z4.boolean().default(false) })).mutation(async ({ ctx, input }) => {
       const { db, school, student, username } = await getStudentLoginRecord(input.schoolCode, input.username);
       if (student?.disabledAt) {

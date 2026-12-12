@@ -85,6 +85,20 @@ describe("staff authentication Remember Me", () => {
 });
 
 describe("student authentication procedures", () => {
+  it("requires a first-login password change while the admission number is the learner password", async () => {
+    const tables = new Map<unknown, any[]>([[schools, [school]], [students, [{ ...student, userId: 101 }]], [studentCredentials, [{ id: 1, studentId: 11, passwordHash: await hashStudentSecret("ADM-0042"), passwordMode: "admission_number" }]], [users, []]]);
+    dbState.current = fakeDb(tables);
+    const status = await appRouter.createCaller(context("student", response(), 101)).auth.studentPasswordStatus();
+    expect(status.mustChangePassword).toBe(true);
+  });
+
+  it("releases the first-login password gate after a learner sets a custom password", async () => {
+    const tables = new Map<unknown, any[]>([[schools, [school]], [students, [{ ...student, userId: 101 }]], [studentCredentials, [{ id: 1, studentId: 11, passwordHash: await hashStudentSecret("LearnerSafe42!"), passwordMode: "custom" }]], [users, []]]);
+    dbState.current = fakeDb(tables);
+    const status = await appRouter.createCaller(context("student", response(), 101)).auth.studentPasswordStatus();
+    expect(status.mustChangePassword).toBe(false);
+  });
+
   it("uses the learner name as username and hashes the admission number as the initial password", async () => {
     vi.mocked(createLocalSession).mockClear();
     const tables = new Map<unknown, any[]>([[schools, [school]], [students, [{ ...student }]], [studentCredentials, []], [users, []]]);
