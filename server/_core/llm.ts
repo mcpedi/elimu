@@ -69,6 +69,8 @@ export type InvokeParams = {
   model?: string;
   thinking?: Record<string, unknown>;
   reasoning?: Record<string, unknown>;
+  reasoningEffort?: "minimal" | "low" | "medium" | "high";
+  reasoning_effort?: "minimal" | "low" | "medium" | "high";
 };
 
 export type ToolCall = {
@@ -212,14 +214,27 @@ const normalizeToolChoice = (
   return toolChoice;
 };
 
-const resolveApiUrl = () =>
-  ENV.forgeApiUrl && ENV.forgeApiUrl.trim().length > 0
-    ? `${ENV.forgeApiUrl.replace(/\/$/, "")}/v1/chat/completions`
-    : "https://forge.manus.im/v1/chat/completions";
+const resolveApiUrl = (resource: "chat/completions" | "models") => {
+  if (ENV.forgeApiKey) {
+    const baseUrl = ENV.forgeApiUrl.trim() || "https://forge.manus.im";
+    return `${baseUrl.replace(/\/+$/, "")}/v1/${resource}`;
+  }
+
+  const baseUrl = ENV.openAiApiBase.trim() || "https://api.openai.com/v1";
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, "");
+  const versionedBaseUrl = normalizedBaseUrl.endsWith("/v1")
+    ? normalizedBaseUrl
+    : `${normalizedBaseUrl}/v1`;
+  return `${versionedBaseUrl}/${resource}`;
+};
+
+const resolveApiKey = () => ENV.forgeApiKey || ENV.openAiApiKey;
 
 const assertApiKey = () => {
-  if (!ENV.forgeApiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
+  if (!resolveApiKey()) {
+    throw new Error(
+      "Configure BUILT_IN_FORGE_API_KEY or OPENAI_API_KEY to enable the assistant"
+    );
   }
 };
 
@@ -354,6 +369,8 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     model,
     thinking,
     reasoning,
+    reasoningEffort,
+    reasoning_effort,
     maxTokens,
     max_tokens,
   } = params;
@@ -380,7 +397,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
 
   const resolvedMaxTokens = max_tokens ?? maxTokens;
   if (typeof resolvedMaxTokens === "number") {
-    payload.max_tokens = resolvedMaxTokens;
+    if (model?.startsWith("gpt-5")) {
+      payload.max_completion_tokens = resolvedMaxTokens;
+    } else {
+      payload.max_tokens = resolvedMaxTokens;
+    }
   }
 
   if (thinking) {
@@ -388,6 +409,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
   }
   if (reasoning) {
     payload.reasoning = reasoning;
+  }
+  const resolvedReasoningEffort =
+    reasoning_effort ?? reasoningEffort ?? (model?.startsWith("gpt-5") ? "low" : undefined);
+  if (resolvedReasoningEffort) {
+    payload.reasoning_effort = resolvedReasoningEffort;
   }
 
   const normalizedResponseFormat = normalizeResponseFormat({
@@ -401,11 +427,11 @@ export async function invokeLLM(params: InvokeParams): Promise<InvokeResult> {
     payload.response_format = normalizedResponseFormat;
   }
 
-  const response = await fetchWithBackoff(resolveApiUrl(), {
+  const response = await fetchWithBackoff(resolveApiUrl("chat/completions"), {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${ENV.forgeApiKey}`,
+      authorization: `Bearer ${resolveApiKey()}`,
     },
     body: JSON.stringify(payload),
   });
@@ -435,12 +461,8 @@ export type ModelsResponse = {
 export async function listLLMModels(): Promise<ModelsResponse> {
   assertApiKey();
 
-  const url = ENV.forgeApiUrl && ENV.forgeApiUrl.trim().length > 0
-    ? `${ENV.forgeApiUrl.replace(/\/$/, "")}/v1/models`
-    : "https://forge.manus.im/v1/models";
-
-  const response = await fetchWithBackoff(url, {
-    headers: { authorization: `Bearer ${ENV.forgeApiKey}` },
+  const response = await fetchWithBackoff(resolveApiUrl("models"), {
+    headers: { authorization: `Bearer ${resolveApiKey()}` },
   });
 
   if (!response.ok) {

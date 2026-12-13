@@ -5,6 +5,8 @@ export const ENV = {
   isProduction: process.env.NODE_ENV === "production",
   forgeApiUrl: process.env.BUILT_IN_FORGE_API_URL ?? "",
   forgeApiKey: process.env.BUILT_IN_FORGE_API_KEY ?? "",
+  openAiApiBase: process.env.OPENAI_API_BASE ?? "",
+  openAiApiKey: process.env.OPENAI_API_KEY ?? "",
   storageBucket: process.env.STORAGE_BUCKET ?? process.env.S3_BUCKET ?? "",
   storageRegion: process.env.STORAGE_REGION ?? process.env.S3_REGION ?? "",
   storageEndpoint: process.env.STORAGE_ENDPOINT ?? process.env.S3_ENDPOINT ?? "",

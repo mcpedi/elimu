@@ -10,6 +10,8 @@ var ENV = {
   isProduction: process.env.NODE_ENV === "production",
   forgeApiUrl: process.env.BUILT_IN_FORGE_API_URL ?? "",
   forgeApiKey: process.env.BUILT_IN_FORGE_API_KEY ?? "",
+  openAiApiBase: process.env.OPENAI_API_BASE ?? "",
+  openAiApiKey: process.env.OPENAI_API_KEY ?? "",
   storageBucket: process.env.STORAGE_BUCKET ?? process.env.S3_BUCKET ?? "",
   storageRegion: process.env.STORAGE_REGION ?? process.env.S3_REGION ?? "",
   storageEndpoint: process.env.STORAGE_ENDPOINT ?? process.env.S3_ENDPOINT ?? "",
@@ -1078,6 +1080,9 @@ function buildFeeStatementSheet(learners, options = {}) {
 }
 
 // server/attendance.ts
+function shouldNotifyGuardianOfAbsence(previousStatus, nextStatus) {
+  return nextStatus === "absent" && previousStatus !== "absent";
+}
 function summarizeAttendance(entries) {
   const present = entries.filter((entry) => entry.status === "present" || entry.status === "late").length;
   const absences = entries.filter((entry) => entry.status === "absent").length;
@@ -2877,13 +2882,14 @@ var schoolRouter = router({
     const today = dayStamp();
     if (ctx.user.role === "parent" || ctx.user.role === "student") {
       const studentIds = await getLinkedStudentIds(ctx.user.id, ctx.user.role);
-      const [attendanceRows, feeRows, resultRows] = await Promise.all([
-        studentIds.length ? db.select({ status: attendanceRecords.status, date: attendanceRecords.attendanceDate }).from(attendanceRecords).where(inArray2(attendanceRecords.studentId, studentIds)).orderBy(desc2(attendanceRecords.attendanceDate)).limit(7) : [],
+      const [linkedLearners, attendanceRows, feeRows, resultRows] = await Promise.all([
+        studentIds.length ? db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName, admissionNo: students.admissionNo, form: schoolClasses.form, stream: schoolClasses.stream }).from(students).leftJoin(schoolClasses, eq5(students.currentClassId, schoolClasses.id)).where(and3(eq5(students.schoolId, school.id), inArray2(students.id, studentIds))).orderBy(asc2(students.lastName), asc2(students.firstName)).limit(20) : [],
+        studentIds.length ? db.select({ studentId: students.id, firstName: students.firstName, lastName: students.lastName, status: attendanceRecords.status, date: attendanceRecords.attendanceDate }).from(attendanceRecords).innerJoin(students, eq5(attendanceRecords.studentId, students.id)).where(and3(eq5(students.schoolId, school.id), inArray2(students.id, studentIds))).orderBy(desc2(attendanceRecords.attendanceDate)).limit(7) : [],
         studentIds.length ? db.select({ amountDue: studentFeeAccounts.amountDue, amountPaid: studentFeeAccounts.amountPaid, studentId: studentFeeAccounts.studentId }).from(studentFeeAccounts).where(inArray2(studentFeeAccounts.studentId, studentIds)) : [],
         studentIds.length ? db.select({ score: marks.score, grade: marks.grade, studentId: marks.studentId }).from(marks).where(inArray2(marks.studentId, studentIds)).orderBy(desc2(marks.enteredAt)).limit(10) : []
       ]);
       const balance = feeRows.reduce((sum, row) => sum + Number(row.amountDue) - Number(row.amountPaid), 0);
-      return { kind: "portal", linkedStudentCount: studentIds.length, feeBalance: balance, recentAttendance: attendanceRows, recentResults: resultRows, announcements: await announcementFeedForUser(ctx.user.id, ctx.user.role) };
+      return { kind: "portal", linkedStudentCount: studentIds.length, linkedLearners, feeBalance: balance, recentAttendance: attendanceRows, recentResults: resultRows, announcements: await announcementFeedForUser(ctx.user.id, ctx.user.role) };
     }
     const [studentCount, teacherCount, classCount, attendanceCount, paymentSum, outstandingRows, recentPaymentRows, recentMarkRows] = await Promise.all([
       db.select({ count: sql3`count(*)` }).from(students).where(and3(eq5(students.schoolId, school.id), eq5(students.status, "active"))),
@@ -3392,6 +3398,27 @@ var schoolRouter = router({
     })
   }),
   cbc: router({
+    progressDashboard: protectedProcedure.input(z3.object({ classId: z3.number().int().positive() })).query(async ({ ctx, input }) => {
+      requireRole(ctx.user, academicRoles);
+      const { db, school } = await getOperatingSchool();
+      await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
+      const scope = and3(eq5(cbcRubrics.schoolId, school.id), eq5(cbcRubrics.classId, input.classId), eq5(students.schoolId, school.id));
+      const [levelRows, learnerRows, strandRows] = await Promise.all([
+        db.select({ level: cbcEvidence.performanceLevel, total: count() }).from(cbcEvidence).innerJoin(cbcStrands, eq5(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(students, eq5(cbcEvidence.studentId, students.id)).where(scope).groupBy(cbcEvidence.performanceLevel),
+        db.select({ total: sql3`count(distinct ${cbcEvidence.studentId})` }).from(cbcEvidence).innerJoin(cbcStrands, eq5(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(students, eq5(cbcEvidence.studentId, students.id)).where(scope),
+        db.select({ strandId: cbcStrands.id, strandName: cbcStrands.strandName, total: count(), meetingOrExceeding: sql3`count(*) filter (where ${cbcEvidence.performanceLevel} in ('meeting', 'exceeding'))` }).from(cbcEvidence).innerJoin(cbcStrands, eq5(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(students, eq5(cbcEvidence.studentId, students.id)).where(scope).groupBy(cbcStrands.id, cbcStrands.strandName).orderBy(asc2(cbcStrands.strandName)).limit(100)
+      ]);
+      const levels = { below: 0, approaching: 0, meeting: 0, exceeding: 0 };
+      for (const row of levelRows) if (row.level in levels) levels[row.level] = Number(row.total);
+      return { totalEvidence: Object.values(levels).reduce((sum, value) => sum + value, 0), learnersAssessed: Number(learnerRows[0]?.total ?? 0), levels, strandSummaries: strandRows.map((row) => ({ ...row, total: Number(row.total), meetingOrExceeding: Number(row.meetingOrExceeding) })) };
+    }),
+    myProgress: protectedProcedure.query(async ({ ctx }) => {
+      requireRole(ctx.user, ["parent", "student"]);
+      const { db, school } = await getOperatingSchool();
+      const studentIds = await getLinkedStudentIds(ctx.user.id, ctx.user.role);
+      if (!studentIds.length) return [];
+      return db.select({ id: cbcEvidence.id, studentId: students.id, firstName: students.firstName, lastName: students.lastName, subjectName: subjects.name, rubricTitle: cbcRubrics.title, strandName: cbcStrands.strandName, subStrandName: cbcStrands.subStrandName, learningOutcome: cbcStrands.learningOutcome, performanceLevel: cbcEvidence.performanceLevel, evidence: cbcEvidence.evidence, assessmentDate: cbcEvidence.assessmentDate }).from(cbcEvidence).innerJoin(cbcStrands, eq5(cbcEvidence.strandId, cbcStrands.id)).innerJoin(cbcRubrics, eq5(cbcStrands.rubricId, cbcRubrics.id)).innerJoin(subjects, eq5(cbcRubrics.subjectId, subjects.id)).innerJoin(students, eq5(cbcEvidence.studentId, students.id)).where(and3(eq5(cbcRubrics.schoolId, school.id), eq5(students.schoolId, school.id), inArray2(students.id, studentIds))).orderBy(desc2(cbcEvidence.assessmentDate), asc2(students.lastName), asc2(students.firstName)).limit(300);
+    }),
     workspace: protectedProcedure.input(z3.object({ classId: z3.number().int().positive().optional() }).optional()).query(async ({ ctx, input }) => {
       requireRole(ctx.user, academicRoles);
       const { db, school } = await getOperatingSchool();
@@ -3909,15 +3936,23 @@ var schoolRouter = router({
       requireRole(ctx.user, academicRoles);
       const { db, school } = await getOperatingSchool();
       await assertTeacherAssignment(ctx.user.id, ctx.user.role, input.classId);
-      const classStudents = await db.select({ id: students.id }).from(students).where(and3(eq5(students.currentClassId, input.classId), eq5(students.schoolId, school.id)));
+      const classStudents = await db.select({ id: students.id, firstName: students.firstName, lastName: students.lastName }).from(students).where(and3(eq5(students.currentClassId, input.classId), eq5(students.schoolId, school.id)));
       const allowed = new Set(classStudents.map((row) => row.id));
       if (input.records.some((record) => !allowed.has(record.studentId))) throw new TRPCError5({ code: "BAD_REQUEST", message: "Attendance may only be recorded for students in the selected class." });
-      for (const record of input.records) {
-        const attendanceDate = toDate(input.attendanceDate);
-        const [existing] = await db.select({ id: attendanceRecords.id }).from(attendanceRecords).where(and3(eq5(attendanceRecords.studentId, record.studentId), eq5(attendanceRecords.attendanceDate, attendanceDate))).limit(1);
-        if (existing) await db.update(attendanceRecords).set({ classId: input.classId, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id }).where(eq5(attendanceRecords.id, existing.id));
-        else await db.insert(attendanceRecords).values({ classId: input.classId, studentId: record.studentId, attendanceDate, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id });
-      }
+      await db.transaction(async (tx) => {
+        for (const record of input.records) {
+          const attendanceDate = toDate(input.attendanceDate);
+          const [existing] = await tx.select({ id: attendanceRecords.id, status: attendanceRecords.status }).from(attendanceRecords).where(and3(eq5(attendanceRecords.studentId, record.studentId), eq5(attendanceRecords.attendanceDate, attendanceDate))).limit(1);
+          if (existing) await tx.update(attendanceRecords).set({ classId: input.classId, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id }).where(eq5(attendanceRecords.id, existing.id));
+          else await tx.insert(attendanceRecords).values({ classId: input.classId, studentId: record.studentId, attendanceDate, status: record.status, absenceReason: record.absenceReason, markedByUserId: ctx.user.id });
+          if (shouldNotifyGuardianOfAbsence(existing?.status, record.status)) {
+            const learner = classStudents.find((row) => row.id === record.studentId);
+            const guardiansWithAccounts = await tx.select({ userId: guardians.userId }).from(studentGuardians).innerJoin(guardians, eq5(studentGuardians.guardianId, guardians.id)).innerJoin(users, eq5(guardians.userId, users.id)).where(and3(eq5(studentGuardians.studentId, record.studentId), eq5(guardians.schoolId, school.id), eq5(users.schoolId, school.id), eq5(users.role, "parent"), isNotNull(guardians.userId)));
+            const recipientIds = Array.from(new Set(guardiansWithAccounts.map((row) => row.userId).filter((id) => id !== null)));
+            if (recipientIds.length) await tx.insert(notifications).values(recipientIds.map((userId) => ({ userId, category: "attendance", title: `Attendance update: ${learner.firstName} ${learner.lastName}`, body: `An absence was recorded for ${learner.firstName} ${learner.lastName} on ${input.attendanceDate}. Contact the school if you need help or believe this record is incorrect.`, link: "/" })));
+          }
+        }
+      });
       await writeAuditLog({ schoolId: school.id, actorUserId: ctx.user.id, action: "attendance.recorded", entityType: "attendance", metadata: { classId: input.classId, attendanceDate: input.attendanceDate, count: input.records.length } });
       return { saved: input.records.length };
     }),
@@ -4313,10 +4348,22 @@ var normalizeToolChoice = (toolChoice, tools) => {
   }
   return toolChoice;
 };
-var resolveApiUrl = () => ENV.forgeApiUrl && ENV.forgeApiUrl.trim().length > 0 ? `${ENV.forgeApiUrl.replace(/\/$/, "")}/v1/chat/completions` : "https://forge.manus.im/v1/chat/completions";
+var resolveApiUrl = (resource) => {
+  if (ENV.forgeApiKey) {
+    const baseUrl2 = ENV.forgeApiUrl.trim() || "https://forge.manus.im";
+    return `${baseUrl2.replace(/\/+$/, "")}/v1/${resource}`;
+  }
+  const baseUrl = ENV.openAiApiBase.trim() || "https://api.openai.com/v1";
+  const normalizedBaseUrl = baseUrl.replace(/\/+$/, "");
+  const versionedBaseUrl = normalizedBaseUrl.endsWith("/v1") ? normalizedBaseUrl : `${normalizedBaseUrl}/v1`;
+  return `${versionedBaseUrl}/${resource}`;
+};
+var resolveApiKey = () => ENV.forgeApiKey || ENV.openAiApiKey;
 var assertApiKey = () => {
-  if (!ENV.forgeApiKey) {
-    throw new Error("OPENAI_API_KEY is not configured");
+  if (!resolveApiKey()) {
+    throw new Error(
+      "Configure BUILT_IN_FORGE_API_KEY or OPENAI_API_KEY to enable the assistant"
+    );
   }
 };
 var normalizeResponseFormat = ({
@@ -4408,6 +4455,8 @@ async function invokeLLM(params) {
     model,
     thinking,
     reasoning,
+    reasoningEffort,
+    reasoning_effort,
     maxTokens,
     max_tokens
   } = params;
@@ -4429,13 +4478,21 @@ async function invokeLLM(params) {
   }
   const resolvedMaxTokens = max_tokens ?? maxTokens;
   if (typeof resolvedMaxTokens === "number") {
-    payload.max_tokens = resolvedMaxTokens;
+    if (model?.startsWith("gpt-5")) {
+      payload.max_completion_tokens = resolvedMaxTokens;
+    } else {
+      payload.max_tokens = resolvedMaxTokens;
+    }
   }
   if (thinking) {
     payload.thinking = thinking;
   }
   if (reasoning) {
     payload.reasoning = reasoning;
+  }
+  const resolvedReasoningEffort = reasoning_effort ?? reasoningEffort ?? (model?.startsWith("gpt-5") ? "low" : void 0);
+  if (resolvedReasoningEffort) {
+    payload.reasoning_effort = resolvedReasoningEffort;
   }
   const normalizedResponseFormat = normalizeResponseFormat({
     responseFormat,
@@ -4446,11 +4503,11 @@ async function invokeLLM(params) {
   if (normalizedResponseFormat) {
     payload.response_format = normalizedResponseFormat;
   }
-  const response = await fetchWithBackoff(resolveApiUrl(), {
+  const response = await fetchWithBackoff(resolveApiUrl("chat/completions"), {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${ENV.forgeApiKey}`
+      authorization: `Bearer ${resolveApiKey()}`
     },
     body: JSON.stringify(payload)
   });
